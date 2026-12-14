@@ -1,18 +1,24 @@
 /**
- * Dino's TV Tracker — automation for the Google Sheet.
+ * Dino's TV Tracker — automation for the Google Sheet (v2, Dec 2026).
  *
- * Setup (once, on a computer):
- *   1. In the sheet: Extensions → Apps Script. Delete the starter code and paste this whole file. Save.
- *   2. Pick "setUp" in the function dropdown at the top and click Run. Approve the permissions.
- *   3. Reload the sheet. A "TV Tracker" menu appears, and everything below runs on its own.
+ * Install: in the sheet, Extensions → Apps Script. Select everything in the editor, paste this whole file over it,
+ * and click Save. That's it — the edit and nightly triggers you already have keep working.
+ * (If anything ever stops running on its own: TV Tracker menu → Repair automation.)
  *
  * What it does:
- *   - Type a show's name in Dashboard → Add a show (or in an empty row of Shows) and its poster and details fill in.
- *   - Tick Log on a show you're watching: Watched goes up by one and Next up moves on.
- *     Finishing the last episode of an ended show marks it Watched and fills in the date.
- *   - Changing a status to Watching adds the Log checkbox and loads its episodes; Watched fills in the finish date.
- *   - Every night it refreshes episode counts and air dates for shows that are still running.
- *   - Tiers (S+ to F) need no script: pick one from the Tier dropdown and the Tiers tab updates itself.
+ *   - Dashboard → Add a show: type a name, press Enter. The poster and details fill in on Shows.
+ *     Typing a title into an empty row of Shows works too.
+ *   - Tick Log on a show you're Watching: Watched goes up by one and Next up moves on.
+ *     Log the last aired episode and the show moves on by itself:
+ *       ended show   → Finished (and Finished on gets today's date)
+ *       still airing → Caught up
+ *   - Changing Status:
+ *       Watching           → adds the Log checkbox and loads its episode list
+ *       Caught up/Finished → marks every aired episode watched
+ *       anything else      → removes the Log checkbox and its episode list
+ *   - Every night at ~4am: refreshes episode counts and air dates for shows still airing.
+ *     A Caught up show whose run has ended (and you've seen it all) becomes Finished.
+ *   - Ratings (S+ to F) and Tags need no script: pick from the dropdowns and the Tiers tab updates itself.
  *
  * Show data comes from TVmaze (https://www.tvmaze.com/api), which is free and needs no key.
  */
@@ -22,103 +28,65 @@ const EPISODES = 'Episodes';
 const DASHBOARD = 'Dashboard';
 const API = 'https://api.tvmaze.com';
 
-// Columns on the Shows tab (1 = A).
+// Columns on the Shows tab (1 = A). Yours on the left, TVmaze data on the right.
 const COL = {
-  title: 1, poster: 2, status: 3, tier: 4, next: 5, log: 6, progress: 7, watched: 8, episodes: 9,
-  length: 10, seen: 11, review: 12, finished: 13, network: 14, year: 15, genres: 16, seasons: 17,
-  airing: 18, nextAirs: 19, mins: 20, id: 21, posterUrl: 22,
+  title: 1, poster: 2, status: 3, rating: 4, tags: 5, next: 6, log: 7, progress: 8, watched: 9, episodes: 10,
+  length: 11, seen: 12, finished: 13, network: 14, year: 15, genres: 16, seasons: 17, airing: 18, nextAirs: 19,
+  lastAired: 20, mins: 21, id: 22, posterUrl: 23,
 };
-const ROW_HEIGHT = 86;
+const LAST_COL = COL.posterUrl;
+const NOT_AIRED = '—'; // Last aired, for a show with nothing aired yet
+const ROW_HEIGHT = 80;
 
-// The "Add a show" box on the Dashboard.
+const S = {
+  watching: 'Watching', caughtUp: 'Caught up', finished: 'Finished',
+  onHold: 'On hold', watchlist: 'Watchlist', dropped: 'Dropped',
+};
+
+/**
+ * Fixes for shows whose TVmaze episode list is wrong or out of order, keyed by TVmaze show ID.
+ *   order:    TVmaze episode IDs in the order to watch them. Episodes are renumbered to match.
+ *   airdates: air dates for episodes TVmaze has no date for, as 'YYYY-MM-DD'.
+ * To find episode IDs: https://api.tvmaze.com/shows/<show ID>/episodes
+ */
+const EPISODE_FIXES = {
+  // Freaks and Geeks: story (DVD and streaming) order, including the three episodes that first aired on Fox Family.
+  755: {
+    order: [66710, 66711, 66712, 66713, 66714, 66715, 66716, 66717, 66718,
+            66719, 66720, 66721, 66722, 66723, 66724, 66725, 66726, 66727],
+    airdates: { 66713: '2000-09-05', 66723: '2000-10-10', 66724: '2000-10-17' },
+  },
+};
+
+// The "Add a show" box on the Dashboard: B9 (merged B9:F9), status in H9, message in J9.
 const ADD = { row: 9, col: 2, status: 'H9', message: 'J9' };
 
 function onOpen() {
-  SpreadsheetApp.getUi()
-    .createMenu('TV Tracker')
-    .addItem('Turn on automation', 'setUp')
+  const ui = SpreadsheetApp.getUi();
+  ui.createMenu('TV Tracker')
     .addItem('Fill in details for new shows', 'fillMissing')
     .addItem('Refresh air dates now', 'refreshAiring')
-    .addSeparator()
     .addSubMenu(
-      SpreadsheetApp.getUi()
-        .createMenu('Sort Shows')
+      ui.createMenu('Sort Shows')
         .addItem('By status (Watching first)', 'sortByStatus')
-        .addItem('By tier (S+ first)', 'sortByTier')
+        .addItem('By rating (S+ first)', 'sortByRating')
         .addItem('By title (A–Z)', 'sortByTitle')
-        .addItem('By next air date', 'sortByNextAirs')
+        .addItem('By most recent air date', 'sortByLastAired')
         .addItem('By length (longest first)', 'sortByLengthLongest')
         .addItem('By length (shortest first)', 'sortByLengthShortest'),
     )
+    .addSeparator()
+    .addItem('Repair automation', 'setUp')
     .addToUi();
 }
 
-// ---------- sorting ----------
-
-const STATUS_ORDER = ['Watching', 'Watchlist', 'Watched', 'Partial', 'Dropped'];
-const TIER_ORDER = ['S+', 'S', 'A', 'B', 'C', 'D', 'F', 'Limited', 'Nostalgia', 'Shorts'];
-
-function sortByStatus() {
-  sortShows((r) => rank(STATUS_ORDER, r[COL.status - 1]), 'status');
-}
-function sortByTier() {
-  sortShows((r) => rank(TIER_ORDER, r[COL.tier - 1]), 'tier');
-}
-function sortByTitle() {
-  sortShows(() => 0, 'title');
-}
-function sortByNextAirs() {
-  sortShows((r) => {
-    const d = r[COL.nextAirs - 1];
-    return d instanceof Date ? d.getTime() : Number.MAX_SAFE_INTEGER; // shows with no date go last
-  }, 'next air date');
-}
-
-function sortByLengthLongest() {
-  sortShows((r) => (typeof r[COL.length - 1] === 'number' ? -r[COL.length - 1] : Number.MAX_SAFE_INTEGER), 'length (longest first)');
-}
-function sortByLengthShortest() {
-  sortShows((r) => (typeof r[COL.length - 1] === 'number' ? r[COL.length - 1] : Number.MAX_SAFE_INTEGER), 'length (shortest first)');
-}
-
-function rank(order, value) {
-  const i = order.indexOf(value);
-  return i === -1 ? order.length : i;
-}
-
-/** "The Office" sorts under O, like a library shelf. */
-function titleKey(title) {
-  return String(title).toLowerCase().replace(/^(the|a|an) /, '');
-}
-
-/** Sorts every show row by key, then by title. Uses two temporary columns that are removed afterwards. */
-function sortShows(keyFn, label) {
-  const sheet = SpreadsheetApp.getActive().getSheetByName(SHOWS);
-  const titles = sheet.getRange(2, COL.title, sheet.getMaxRows() - 1, 1).getValues();
-  let last = 0;
-  titles.forEach(([t], i) => { if (t !== '') last = i + 1; });
-  if (last < 2) return;
-
-  const rows = sheet.getRange(2, 1, last, COL.posterUrl).getValues();
-  const keys = rows.map((r) => [keyFn(r), titleKey(r[COL.title - 1])]);
-  const keyCol = COL.posterUrl + 1;
-  sheet.insertColumnsAfter(COL.posterUrl, 2);
-  try {
-    sheet.getRange(2, keyCol, last, 2).setValues(keys);
-    sheet.getRange(2, 1, last, keyCol + 1).sort([{ column: keyCol, ascending: true }, { column: keyCol + 1, ascending: true }]);
-  } finally {
-    sheet.deleteColumns(keyCol, 2);
-  }
-  SpreadsheetApp.getActive().toast(`Sorted by ${label}.`, 'TV Tracker', 3);
-}
-
-/** Run once. Installs the edit trigger and the nightly refresh (safe to run again). */
+/** Installs the edit trigger and the nightly refresh. Safe to run any time. */
 function setUp() {
   const ss = SpreadsheetApp.getActive();
   ScriptApp.getProjectTriggers().forEach((t) => ScriptApp.deleteTrigger(t));
   ScriptApp.newTrigger('handleEdit').forSpreadsheet(ss).onEdit().create();
   ScriptApp.newTrigger('refreshAiring').timeBased().everyDays(1).atHour(4).create();
-  ss.toast('Automation is on. New shows fill in by themselves and air dates refresh every night.', 'TV Tracker', 8);
+  ss.toast('Automation is on.', 'TV Tracker', 5);
 }
 
 // ---------- edits ----------
@@ -155,7 +123,7 @@ function onTitleEdit(sheet, row, title) {
     return;
   }
   titleCell.clearNote();
-  writeShow(sheet, row, info, sheet.getRange(row, COL.status).getValue() || 'Watchlist');
+  writeShow(sheet, row, info, sheet.getRange(row, COL.status).getValue() || S.watchlist);
 }
 
 function logEpisode(sheet, row) {
@@ -165,41 +133,56 @@ function logEpisode(sheet, row) {
   if (total) watched = Math.min(watched, total);
   watchedCell.setValue(watched);
   sheet.getRange(row, COL.log).setValue(false);
+  if (!total || watched < total) return;
 
-  if (total && watched >= total && sheet.getRange(row, COL.airing).getValue() === 'Ended') {
-    sheet.getRange(row, COL.status).setValue('Watched');
+  // That was the last aired episode.
+  const title = sheet.getRange(row, COL.title).getValue();
+  const ended = sheet.getRange(row, COL.airing).getValue() === 'Ended';
+  const status = ended ? S.finished : S.caughtUp;
+  sheet.getRange(row, COL.status).setValue(status);
+  leaveWatching(sheet, row);
+  if (ended) {
     sheet.getRange(row, COL.finished).setValue(today());
-    sheet.getRange(row, COL.log).removeCheckboxes();
-    SpreadsheetApp.getActive().toast(`You finished ${sheet.getRange(row, COL.title).getValue()}! Give it a rating.`, 'TV Tracker', 6);
+    toast(`You finished ${title}! Pick a Rating for it.`);
+  } else {
+    toast(`You're caught up on ${title}. New episodes will show on the Dashboard.`);
   }
 }
 
 function onStatusEdit(sheet, row, status) {
-  const logCell = sheet.getRange(row, COL.log);
-  if (status === 'Watching') {
-    logCell.insertCheckboxes();
+  if (status === S.watching) {
+    sheet.getRange(row, COL.log).insertCheckboxes();
     const watchedCell = sheet.getRange(row, COL.watched);
     if (watchedCell.getValue() === '') watchedCell.setValue(0);
     const id = sheet.getRange(row, COL.id).getValue();
     if (id) {
       const info = showDetails(id);
-      if (info) saveEpisodes(id, sheet.getRange(row, COL.title).getValue(), info.episodes);
+      if (info) saveEpisodes(id, info.name, info.episodes);
     }
-  } else {
-    logCell.removeCheckboxes();
+    return;
   }
-  if (status === 'Watched') {
-    const finished = sheet.getRange(row, COL.finished);
-    if (!finished.getValue()) finished.setValue(today());
+  leaveWatching(sheet, row);
+  if (status === S.finished || status === S.caughtUp) {
     const total = sheet.getRange(row, COL.episodes).getValue();
     if (total) sheet.getRange(row, COL.watched).setValue(total);
   }
+  if (status === S.finished) {
+    const finished = sheet.getRange(row, COL.finished);
+    if (!finished.getValue()) finished.setValue(today());
+  }
+}
+
+/** Removes the Log checkbox and the show's episode list (only shows you're Watching need them). */
+function leaveWatching(sheet, row) {
+  sheet.getRange(row, COL.log).removeCheckboxes().clearContent();
+  const id = sheet.getRange(row, COL.id).getValue();
+  if (id) saveEpisodes(id, '', []);
 }
 
 function addFromDashboard(dash, value) {
   if (!value) return;
   const message = dash.getRange(ADD.message);
-  const status = dash.getRange(ADD.status).getValue() || 'Watchlist';
+  const status = dash.getRange(ADD.status).getValue() || S.watchlist;
   dash.getRange(ADD.row, ADD.col).clearContent();
   message.setValue(`Looking up "${value}"…`);
   SpreadsheetApp.flush();
@@ -216,38 +199,43 @@ function addFromDashboard(dash, value) {
     return;
   }
   const row = firstEmptyRow(shows);
-  shows.getRange(row, COL.title).setValue(info.name);
-  writeShow(shows, row, info, status);
+  setTitle(shows.getRange(row, COL.title), info.name);
+  const used = writeShow(shows, row, info, status);
   const detail = [info.year, info.network].filter(String).join(', ');
-  message.setValue(`Added ${info.name}${detail ? ` (${detail})` : ''} as ${status}.`);
+  message.setValue(`Added ${info.name}${detail ? ` (${detail})` : ''} as ${used}.`);
 }
 
-// ---------- menu actions and nightly refresh ----------
+// ---------- menu actions ----------
 
 /** Fills in details for any rows that have a title but no TVmaze ID yet. */
 function fillMissing() {
   const sheet = SpreadsheetApp.getActive().getSheetByName(SHOWS);
   const last = sheet.getLastRow();
   if (last < 2) return;
-  const titles = sheet.getRange(2, COL.title, last - 1, 1).getValues();
-  const ids = sheet.getRange(2, COL.id, last - 1, 1).getValues();
+  const rows = sheet.getRange(2, 1, last - 1, LAST_COL).getValues();
   let filled = 0;
-  titles.forEach(([title], i) => {
-    if (!title || ids[i][0]) return;
+  rows.forEach((r, i) => {
+    const title = r[COL.title - 1];
+    if (!title || r[COL.id - 1]) return;
     const row = i + 2;
     const info = findShow(title);
     if (info) {
-      writeShow(sheet, row, info, sheet.getRange(row, COL.status).getValue() || 'Watchlist');
+      writeShow(sheet, row, info, r[COL.status - 1] || S.watchlist);
       filled++;
     } else {
       sheet.getRange(row, COL.title).setNote("Couldn't find this show on TVmaze. Check the spelling.");
     }
     Utilities.sleep(400);
   });
-  SpreadsheetApp.getActive().toast(`Filled in ${filled} show${filled === 1 ? '' : 's'}.`, 'TV Tracker', 5);
+  toast(`Filled in ${filled} show${filled === 1 ? '' : 's'}.`);
 }
 
-/** Updates episode counts and air dates for shows that are still running, and episodes for shows you're watching. */
+// ---------- nightly refresh ----------
+
+/**
+ * Updates episode counts and air dates for shows still airing (and any you're Watching), reading and
+ * writing each column block once instead of cell by cell.
+ */
 function refreshAiring() {
   const lock = LockService.getDocumentLock();
   if (!lock.tryLock(30000)) return;
@@ -255,37 +243,126 @@ function refreshAiring() {
     const sheet = SpreadsheetApp.getActive().getSheetByName(SHOWS);
     const last = sheet.getLastRow();
     if (last < 2) return;
-    const rows = sheet.getRange(2, 1, last - 1, COL.posterUrl).getValues();
+    const n = last - 1;
+    const rows = sheet.getRange(2, 1, n, LAST_COL).getValues();
     const started = Date.now();
+    let changed = false;
 
-    rows.forEach((r, i) => {
+    rows.forEach((r) => {
       if (Date.now() - started > 5 * 60 * 1000) return; // stay under the 6-minute script limit
       const id = r[COL.id - 1];
-      const airing = r[COL.airing - 1];
-      const status = r[COL.status - 1];
-      if (!id || (airing === 'Ended' && status !== 'Watching')) return;
-
+      if (!id || !needsRefresh(r)) return;
       const info = showDetails(id);
       Utilities.sleep(400);
       if (!info) return;
-      const row = i + 2;
-      sheet.getRange(row, COL.episodes, 1, 2).setValues([[info.aired, info.length]]);
-      sheet.getRange(row, COL.seasons, 1, 3).setValues([[info.seasons, info.status, info.nextAirs ? toDate(info.nextAirs) : '']]);
-      if (status === 'Watching') saveEpisodes(id, r[COL.title - 1], info.episodes);
+      applyRefresh(r, info, today());
+      changed = true;
+      if (r[COL.status - 1] === S.watching) saveEpisodes(id, info.name, info.episodes);
     });
+    if (!changed) return;
+
+    const block = (from, to) => rows.map((r) => r.slice(from - 1, to));
+    sheet.getRange(2, COL.status, n, 1).setValues(block(COL.status, COL.status));
+    sheet.getRange(2, COL.episodes, n, 2).setValues(block(COL.episodes, COL.length));
+    sheet.getRange(2, COL.finished, n, 1).setValues(block(COL.finished, COL.finished));
+    sheet.getRange(2, COL.seasons, n, 4).setValues(block(COL.seasons, COL.lastAired));
   } finally {
     lock.releaseLock();
   }
 }
 
+/** Shows that can still change: anything not ended, plus anything you're Watching. */
+function needsRefresh(r) {
+  return r[COL.airing - 1] !== 'Ended' || r[COL.status - 1] === S.watching;
+}
+
+/** Writes fresh TVmaze info into one row (an array from getValues). Pure, so it can be tested. */
+function applyRefresh(r, info, todayDate) {
+  const wasCaughtUp = r[COL.status - 1] === S.caughtUp;
+  const watchedAll = Number(r[COL.watched - 1]) >= info.aired;
+  r[COL.episodes - 1] = info.aired;
+  r[COL.length - 1] = info.length;
+  r[COL.seasons - 1] = info.seasons;
+  r[COL.airing - 1] = info.status;
+  r[COL.nextAirs - 1] = info.nextAirs ? toDate(info.nextAirs) : '';
+  r[COL.lastAired - 1] = info.lastAired ? toDate(info.lastAired) : NOT_AIRED;
+  // Caught up on a show that has now ended, with nothing left to watch → Finished.
+  if (wasCaughtUp && info.status === 'Ended' && watchedAll) {
+    r[COL.status - 1] = S.finished;
+    if (!r[COL.finished - 1]) r[COL.finished - 1] = todayDate;
+  }
+  return r;
+}
+
+// ---------- sorting ----------
+
+const STATUS_ORDER = [S.watching, S.caughtUp, S.onHold, S.watchlist, S.finished, S.dropped];
+const RATING_ORDER = ['S+', 'S', 'A', 'B', 'C', 'D', 'F'];
+
+function sortByStatus() { sortShows((r) => rank(STATUS_ORDER, r[COL.status - 1]), 'status'); }
+function sortByRating() { sortShows((r) => rank(RATING_ORDER, r[COL.rating - 1]), 'rating'); }
+function sortByTitle() { sortShows(() => 0, 'title'); }
+function sortByLastAired() {
+  sortShows((r) => {
+    const d = r[COL.lastAired - 1];
+    return d instanceof Date ? -d.getTime() : Number.MAX_SAFE_INTEGER;
+  }, 'most recent air date');
+}
+function sortByLengthLongest() {
+  sortShows((r) => (typeof r[COL.length - 1] === 'number' ? -r[COL.length - 1] : Number.MAX_SAFE_INTEGER), 'length (longest first)');
+}
+function sortByLengthShortest() {
+  sortShows((r) => (typeof r[COL.length - 1] === 'number' ? r[COL.length - 1] : Number.MAX_SAFE_INTEGER), 'length (shortest first)');
+}
+
+function rank(order, value) {
+  const i = order.indexOf(value);
+  return i === -1 ? order.length : i;
+}
+
+/** "The Office" sorts under O, like a library shelf. */
+function titleKey(title) {
+  return String(title).toLowerCase().replace(/^(the|a|an) /, '');
+}
+
+/** Sorts every show row by key, then title, using two temporary columns removed afterwards. */
+function sortShows(keyFn, label) {
+  const sheet = SpreadsheetApp.getActive().getSheetByName(SHOWS);
+  const last = sheet.getLastRow();
+  if (last < 3) return;
+  const n = last - 1;
+  const rows = sheet.getRange(2, 1, n, LAST_COL).getValues();
+  const keys = rows.map((r) => [keyFn(r), titleKey(r[COL.title - 1])]);
+  const keyCol = sheet.getMaxColumns() + 1;
+  sheet.insertColumnsAfter(sheet.getMaxColumns(), 2);
+  try {
+    sheet.getRange(2, keyCol, n, 2).setValues(keys);
+    sheet.getRange(2, 1, n, keyCol + 1).sort([{ column: keyCol, ascending: true }, { column: keyCol + 1, ascending: true }]);
+  } finally {
+    sheet.deleteColumns(keyCol, 2);
+  }
+  toast(`Sorted by ${label}.`);
+}
+
 // ---------- writing to the sheet ----------
 
+/** Writes a title as plain text, so "12 12 12" or "1883" isn't turned into a date or number. */
+function setTitle(cell, title) {
+  cell.setNumberFormat('@').setValue(String(title));
+}
+
+/** Fills in a show's row. Returns the status actually used. */
 function writeShow(sheet, row, info, status) {
+  const titleCell = sheet.getRange(row, COL.title);
+  if (typeof titleCell.getValue() !== 'string') setTitle(titleCell, info.name);
+  // "Finished" only makes sense for an ended show; a show still airing is "Caught up".
+  if (status === S.finished && info.status !== 'Ended') status = S.caughtUp;
   sheet.getRange(row, COL.status).setValue(status);
   sheet.getRange(row, COL.episodes, 1, 2).setValues([[info.aired, info.length]]);
-  sheet.getRange(row, COL.network, 1, 9).setValues([[
+  sheet.getRange(row, COL.network, 1, 10).setValues([[
     info.network, info.year, info.genres.join(', '), info.seasons, info.status,
-    info.nextAirs ? toDate(info.nextAirs) : '', info.runtime, info.id, info.poster,
+    info.nextAirs ? toDate(info.nextAirs) : '', info.lastAired ? toDate(info.lastAired) : NOT_AIRED,
+    info.runtime, info.id, info.poster,
   ]]);
   // Poster, Next up and Progress are formulas; copy them from row 2 in case this row lost them.
   [COL.poster, COL.next, COL.progress].forEach((c) =>
@@ -293,30 +370,34 @@ function writeShow(sheet, row, info, status) {
   );
   sheet.setRowHeight(row, ROW_HEIGHT);
 
-  if (status === 'Watching') {
+  if (status === S.watching) {
     sheet.getRange(row, COL.log).insertCheckboxes();
     if (sheet.getRange(row, COL.watched).getValue() === '') sheet.getRange(row, COL.watched).setValue(0);
     saveEpisodes(info.id, info.name, info.episodes);
-  } else if (status === 'Watched') {
+  } else if (status === S.finished || status === S.caughtUp) {
     sheet.getRange(row, COL.watched).setValue(info.aired);
-    if (!sheet.getRange(row, COL.finished).getValue()) sheet.getRange(row, COL.finished).setValue(today());
+    if (status === S.finished && !sheet.getRange(row, COL.finished).getValue()) {
+      sheet.getRange(row, COL.finished).setValue(today());
+    }
   }
+  return status;
 }
 
-/** Replaces this show's rows on the Episodes tab (Next up on Shows looks them up there). */
+/** Replaces this show's rows on the Episodes tab (Next up looks them up there). Pass [] to remove them. */
 function saveEpisodes(id, title, episodes) {
   const sheet = SpreadsheetApp.getActive().getSheetByName(EPISODES);
   const last = sheet.getLastRow();
   const existing = last > 1 ? sheet.getRange(2, 1, last - 1, 5).getValues() : [];
   const prefix = `${id}|`;
   const kept = existing.filter((r) => r[0] && !String(r[0]).startsWith(prefix));
+  if (!episodes.length && kept.length === existing.length) return; // nothing to remove
   const added = episodes.map((e) => [`${id}|${e.n}`, title, e.code, `${e.code} · ${e.name}`, e.airdate ? toDate(e.airdate) : '']);
   const all = kept.concat(added);
 
   if (last > 1) sheet.getRange(2, 1, last - 1, 5).clearContent();
   if (!all.length) return;
   if (sheet.getMaxRows() < all.length + 1) sheet.insertRowsAfter(sheet.getMaxRows(), all.length + 1 - sheet.getMaxRows());
-  sheet.getRange(2, 1, all.length, 1).setNumberFormat('@'); // keys stay text
+  sheet.getRange(2, 1, all.length, 2).setNumberFormat('@'); // keys and titles stay text
   sheet.getRange(2, 1, all.length, 5).setValues(all);
 }
 
@@ -358,11 +439,17 @@ function fetchShow(path) {
   return null;
 }
 
-function summarize(show) {
-  const now = Date.now();
+function summarize(show, now) {
+  now = now || Date.now();
   const embedded = show._embedded || {};
-  const eps = (embedded.episodes || []).filter((e) => e.number != null);
-  const aired = eps.filter((e) => e.airstamp && Date.parse(e.airstamp) <= now);
+  let eps = (embedded.episodes || []).filter((e) => e.number != null);
+  const fix = EPISODE_FIXES[show.id];
+  if (fix) eps = applyEpisodeFix(eps, fix);
+  // Once a show has ended, every episode on its list counts as aired, even ones TVmaze has no date for.
+  const ended = show.status === 'Ended';
+  const aired = eps.filter((e) => ended || (e.airstamp && Date.parse(e.airstamp) <= now));
+  const latest = aired.reduce((max, e) => (e.airdate && e.airdate > max ? e.airdate : max), '');
+  const previous = embedded.previousepisode ? embedded.previousepisode.airdate || '' : '';
   return {
     id: show.id,
     name: show.name,
@@ -379,11 +466,34 @@ function summarize(show) {
       ? Math.round((aired.reduce((sum, e) => sum + (e.runtime || show.runtime || show.averageRuntime || 0), 0) / 60) * 10) / 10
       : '',
     nextAirs: embedded.nextepisode ? embedded.nextepisode.airdate : '',
+    lastAired: latest || previous,
     episodes: aired.map((e, i) => ({ n: i + 1, code: `S${e.season} E${e.number}`, name: e.name, airdate: e.airdate })),
   };
 }
 
-// ---------- dates ----------
+/** Fills in missing air dates, then puts the episodes in the fix's order and renumbers them within each season. */
+function applyEpisodeFix(eps, fix) {
+  const dates = fix.airdates || {};
+  let list = eps.map((e) => (dates[e.id] && !e.airdate
+    ? Object.assign({}, e, { airdate: dates[e.id], airstamp: `${dates[e.id]}T00:00:00Z` })
+    : e));
+  if (fix.order) {
+    const pos = (e) => { const i = fix.order.indexOf(e.id); return i === -1 ? fix.order.length : i; };
+    list = list.slice().sort((a, b) => pos(a) - pos(b));
+    const counts = {};
+    list = list.map((e) => {
+      counts[e.season] = (counts[e.season] || 0) + 1;
+      return Object.assign({}, e, { number: counts[e.season] });
+    });
+  }
+  return list;
+}
+
+// ---------- small helpers ----------
+
+function toast(msg) {
+  SpreadsheetApp.getActive().toast(msg, 'TV Tracker', 6);
+}
 
 function today() {
   const d = new Date();
