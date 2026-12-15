@@ -33,19 +33,18 @@ It's one file of [Google Apps Script](https://developers.google.com/apps-script)
   New episodes of shows you're *Watching* or *Following* go on the calendar too (🆕). It re-plans every night from what you've actually logged, so falling behind or binging ahead just reshapes the days left. A show typed into a goal that isn't on your list is added as *Watchlist*, and on its first planned day it switches to *Watching*. Pick a month from the dropdown to look ahead.
 - **IMDb ratings.** The *IMDb* and *Votes* columns on Shows fill in from OMDb, a batch each night. *Sort Shows → By IMDb rating* weighs vote counts (like IMDb's own Top 250), so a 9.1 from 200 votes doesn't outrank a 9.0 from 500,000.
 - **Nightly refresh.** At about 4 AM it updates episode counts and air dates for shows that are still running, and for anything you're watching, then re-plans the calendar. A *Following* show that has ended, with nothing left to see, becomes *Finished*. New episodes of *Following* shows show up on the Dashboard and the Calendar.
-- **Ratings and tags.** Rate shows from S+ to F, or tag them *Limited*, *Nostalgia* or *Shorts*. The Tiers tab lays out the posters for each tier with plain sheet formulas, ordered by the *Order* column.
-- **Dashboard.** Totals for each status, episodes and hours watched, what you're watching now, new episodes, what's coming up, and how many shows are in each rating.
-- **Sorting.** The *TV Tracker* menu sorts the Shows tab by status, your rating, IMDb rating, title (ignoring "The" and "A", like a library shelf), most recent air date, or length.
+- **Favorites.** Tick ⭐ on any show and it joins the Dashboard's Favorites box.
+- **Dashboard.** Totals for each status, episodes and hours watched, what you're watching now, new episodes, what's coming up, and your favorites.
+- **Sorting.** The *TV Tracker* menu sorts the Shows tab by status, favorites first, IMDb rating, title (ignoring "The" and "A", like a library shelf), most recent air date, or length.
 - **Episode fixes.** When TVmaze's episode list is wrong or out of order for a show, `EPISODE_FIXES` in `Code.gs` can reorder it or fill in missing dates. Freaks and Geeks is set to its story order.
 
 ## The sheet
 
 | Tab | What's on it |
 |---|---|
-| **Dashboard** | Stats, the *Add a show* box (B9, status in H9), currently watching, new and upcoming episodes, rating counts. All formulas apart from the add box. |
+| **Dashboard** | Stats, the *Add a show* box (B9, status in H9), currently watching, new and upcoming episodes, favorites. All formulas apart from the add box. |
 | **Calendar** | Goals (rows 5–14: Show, Goal, By, Start, and the plan's progress), a month picker (C16) and the month grid (B19:H24, formulas). Hidden helpers in J:K. |
-| **Shows** | One row per show, columns A–AA. Your columns: Show, Status, Rating, Tags, Log, Watched, Seasons seen, Finished on, Order. TVmaze columns: Episodes, Length, Network, Year, Genres, Seasons, Airing, Next airs, Last aired, Mins, TVmaze ID, Poster URL. IMDb columns: IMDb, Votes, IMDb ID (hidden). Poster, Next up and Progress are formulas. |
-| **Tiers** | Posters grouped by rating and tag, built by one formula in A4. |
+| **Shows** | One row per show, columns A–AA. Your columns: Show, Status, ⭐, Log, Watched, Seasons seen, Finished on. E and X are hidden and unused. TVmaze columns: Episodes, Length, Network, Year, Genres, Seasons, Airing, Next airs, Last aired, Mins, TVmaze ID, Poster URL. IMDb columns: IMDb, Votes, IMDb ID (hidden). Poster, Next up and Progress are formulas. |
 | **Episodes** | One row per aired episode of each show you're *Watching* or *Following* (key, show, code, label, air date). *Next up* looks episodes up here. The script manages it. |
 | **Plan** (hidden) | What the Calendar shows: one row per day and item (date, kind: `plan` or `air`, text, TVmaze ID), plus the month list for the picker. The script manages it. |
 
@@ -68,8 +67,8 @@ A few details worth noting:
 - **Calendar math uses day numbers.** Planning counts whole days (days since 1970), not clock times, so daylight saving and time zones can't push an episode onto the wrong day.
 - **Dates are made in the sheet's time zone.** The Apps Script project and the spreadsheet each have their own time zone. A date made at midnight in the script's zone shows up a day early in a sheet set to a zone further west. All dates are now built at midnight in the spreadsheet's own time zone.
 - **Edits never collide.** Each edit takes a document lock, so ticking *Log* twice quickly counts two episodes, not one. The nightly refresh holds the lock only while writing, and matches rows by TVmaze ID, so sorting or editing while it runs is safe.
-- **Sorting with temporary keys.** Sheets can't sort by a custom rule, so the script writes two temporary key columns, sorts by them, then deletes them. That's how "Watching first" and "S+ first" work. Empty rows always go to the bottom.
-- **The list grows without losing its look.** When every row is used, a new row is added inside the list, so it picks up the dropdowns and status and rating colors.
+- **Sorting with temporary keys.** Sheets can't sort by a custom rule, so the script writes two temporary key columns, sorts by them, then deletes them. That's how "Watching first" and "Favorites first" work. Empty rows always go to the bottom.
+- **The list grows without losing its look.** When every row is used, a new row is added inside the list, so it picks up the dropdowns and status colors and ⭐ checkboxes.
 - **Problems show up in the sheet.** A show TVmaze can't find gets a note on its title, and an error appears as a pop-up instead of failing silently.
 
 ## Installing or updating

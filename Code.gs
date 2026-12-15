@@ -1,5 +1,5 @@
 /**
- * Dino's TV Tracker — automation for the Google Sheet (v3, Dec 2026).
+ * Dino's TV Tracker — automation for the Google Sheet (v3.1, Dec 2026).
  *
  * Install: in the sheet, Extensions → Apps Script. Select everything in the editor, paste this whole file over it,
  * and click Save. Then pick "setUp" in the function dropdown and click Run (it adds the nightly IMDb update).
@@ -24,7 +24,7 @@
  *     It re-plans every night from what you've logged, and starts a show (sets it to Watching) on its first day.
  *   - Every night at ~4am: refreshes episode counts and air dates for shows still airing, then re-plans the
  *     calendar. At ~5am it updates a batch of IMDb ratings (every show is covered every few days).
- *   - Ratings (S+ to F) and Tags need no script: pick from the dropdowns and the Tiers tab updates itself.
+ *   - ⭐ needs no script: tick it on a favorite and the Dashboard's Favorites box lists it.
  *
  * Show data comes from TVmaze (https://www.tvmaze.com/api), which is free and needs no key.
  * IMDb ratings come from OMDb (https://www.omdbapi.com), which needs a free key.
@@ -38,12 +38,12 @@ const PLAN = 'Plan';
 const API = 'https://api.tvmaze.com';
 const OMDB = 'https://www.omdbapi.com';
 
-// Columns on the Shows tab (1 = A). Yours on the left, TVmaze data on the right, then Order (used by the Tiers
-// tab) and the IMDb columns.
+// Columns on the Shows tab (1 = A). Yours on the left, TVmaze data on the right, then the IMDb columns.
+// E and X are hidden and unused (they held Tags and the tier Order before v3.1).
 const COL = {
-  title: 1, poster: 2, status: 3, rating: 4, tags: 5, next: 6, log: 7, progress: 8, watched: 9, episodes: 10,
+  title: 1, poster: 2, status: 3, fav: 4, next: 6, log: 7, progress: 8, watched: 9, episodes: 10,
   length: 11, seen: 12, finished: 13, network: 14, year: 15, genres: 16, seasons: 17, airing: 18, nextAirs: 19,
-  lastAired: 20, mins: 21, id: 22, posterUrl: 23, order: 24, imdb: 25, votes: 26, imdbId: 27,
+  lastAired: 20, mins: 21, id: 22, posterUrl: 23, imdb: 25, votes: 26, imdbId: 27,
 };
 const LAST_COL = COL.imdbId; // the last column the script reads
 const NOT_AIRED = '—'; // Last aired, for a show with nothing aired yet
@@ -96,7 +96,7 @@ function onOpen() {
     .addSubMenu(
       ui.createMenu('Sort Shows')
         .addItem('By status (Watching first)', 'sortByStatus')
-        .addItem('By rating (S+ first)', 'sortByRating')
+        .addItem('Favorites first', 'sortByFavorite')
         .addItem('By IMDb rating (best first)', 'sortByImdb')
         .addItem('By title (A–Z)', 'sortByTitle')
         .addItem('By most recent air date', 'sortByLastAired')
@@ -203,7 +203,7 @@ function logEpisode(sheet, row) {
     sheet.getRange(row, COL.status).setValue(S.finished);
     stopTracking(sheet, row);
     sheet.getRange(row, COL.finished).setValue(today());
-    toast(`You finished ${title}! Pick a Rating for it.`);
+    toast(`You finished ${title}! Tick ⭐ if it's a favorite.`);
     return;
   }
   logCell.removeCheckboxes(); // nothing new to log until the next episode airs
@@ -459,10 +459,11 @@ function syncLogBoxes(sheet, rows) {
 // ---------- sorting ----------
 
 const STATUS_ORDER = [S.watching, S.following, S.onHold, S.watchlist, S.finished, S.dropped];
-const RATING_ORDER = ['S+', 'S', 'A', 'B', 'C', 'D', 'F'];
-
 function sortByStatus() { sortShows((r) => rank(STATUS_ORDER, r[COL.status - 1]), 'status'); }
-function sortByRating() { sortShows((r) => rank(RATING_ORDER, r[COL.rating - 1]), 'rating'); }
+/** Starred shows first, each half in status order. */
+function sortByFavorite() {
+  sortShows((r) => (r[COL.fav - 1] === true ? 0 : 100) + rank(STATUS_ORDER, r[COL.status - 1]), 'favorites first');
+}
 function sortByImdb() {
   sortShows((r) => {
     const score = imdbScore(r[COL.imdb - 1], r[COL.votes - 1]);
@@ -535,9 +536,9 @@ function writeShow(sheet, row, info, status) {
   const ended = info.status === 'Ended';
   if (status === S.finished && !ended) status = S.following;
   if (status === S.following && ended) status = S.finished;
-  // Status, Rating and Tags dropdowns; copied from row 2 in case this row is new and doesn't have them.
-  sheet.getRange(2, COL.status, 1, 3)
-    .copyTo(sheet.getRange(row, COL.status, 1, 3), SpreadsheetApp.CopyPasteType.PASTE_DATA_VALIDATION, false);
+  // Status dropdown and ⭐ checkbox; copied from row 2 in case this row is new and doesn't have them.
+  sheet.getRange(2, COL.status, 1, 2)
+    .copyTo(sheet.getRange(row, COL.status, 1, 2), SpreadsheetApp.CopyPasteType.PASTE_DATA_VALIDATION, false);
   sheet.getRange(row, COL.status).setValue(status);
   sheet.getRange(row, COL.episodes, 1, 2).setValues([[info.aired, info.length]]);
   sheet.getRange(row, COL.network, 1, 10).setValues([[
@@ -624,7 +625,7 @@ function firstEmptyRow(sheet) {
   const i = titles.findIndex(([t]) => t === '');
   if (i !== -1) return i + 2;
   if (last < sheet.getMaxRows()) return last + 1;
-  // Every row is used. Add one inside the list rather than below it: the status and rating colors only reach
+  // Every row is used. Add one inside the list rather than below it: the status and ⭐ colors only reach
   // the bottom row of the list, and a row inserted inside it is included in them.
   sheet.insertRowBefore(last);
   return last;
@@ -906,7 +907,7 @@ function replacePlanRows(keep, added) {
 /** Once a month has passed, the month picker moves on to the current month. */
 function keepMonthPicker(ss, cal) {
   const months = ss.getSheetByName(PLAN).getRange(CAL.months).getDisplayValues().map((r) => r[0]);
-  const picker = cal.getRange(CAL.month);
+  const picker = cal.getRange(CAL.month).setNumberFormat('@'); // plain text, or "January 2027" turns into a date and fails the dropdown
   if (!months.includes(picker.getDisplayValue())) picker.setValue(months[0]);
 }
 
